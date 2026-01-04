@@ -28,15 +28,15 @@ typedef struct {
 
 RESULT(Request);
 
-// TODO this function should return Head and Body separated. 
-// It should also check maximum size of body.
-// Read body only if Content-Length Header is present. And only amount of bytes specified there. 
-// TODO Should return HeadBodySeparatedHttpRequest.
+typedef struct {
+    StrSlice head; 
+    StrSlice leftover;
+} HttpHead;
 
-// TODO move validation and parsing here. So we could abort as early as possible on invald requests.
-// We could reuse http_parse_request wand modify it to just evaluate the header
+RESULT(HttpHead);
 
-StrSliceResult read_http_head(int client_fd, Arena* arena) {
+// TODO does not work. We can't gurantee that there is no bit of body in the readed bytes.
+HttpHeadResult read_http_head(int client_fd, Arena* arena) {
     StrBuilder sb = sb_make(arena, 4096);
     size_t req_size = 0;
     char temp[2048];
@@ -44,22 +44,33 @@ StrSliceResult read_http_head(int client_fd, Arena* arena) {
     while (1) {
         int n = read(client_fd, temp, sizeof(temp));
         if (n <= 0) {
-            return StrSliceResult_fail(make_error("Client disconnected"));
+            return HttpHeadResult_fail(make_error("Client disconnected"));
         }
         req_size += n;
         if (req_size > MAX_REQUEST_SIZE) {
-            return StrSliceResult_fail(make_error(MAX_REQUEST_SIZE_ERR));
+            return HttpHeadResult_fail(make_error(MAX_REQUEST_SIZE_ERR));
+        }
+
+
+        void* pos = memmem(temp, n, "\r\n\r\n", 4);
+        if (pos != NULL) {
+            size_t head_bytes = (char*)pos - temp + 4;
+            sb_push_slice(&sb, slice_from_cstr_len(temp, head_bytes));
+            StrSlice head = sb_to_slice(&sb);
+
+            size_t leftover_bytes = n - head_bytes; 
+            StrSlice leftover = slice_from_cstr_len(temp + head_bytes, leftover_bytes);
+
+            HttpHead head_with_leftover = (HttpHead) { 
+                .head = head, 
+                .leftover = leftover 
+            };
+
+            return HttpHeadResult_success(head_with_leftover);
         }
 
         sb_push_slice(&sb, slice_from_cstr_len(temp, n));
-
-        if (sb.len >= 4 && memmem(sb.ptr, sb.len, "\r\n\r\n", 4) != NULL) {
-             break; 
-        }
     }     
-
-    StrSlice result = sb_to_slice(&sb);
-    return StrSliceResult_success(result);
 }
 
 // Non complete list..
@@ -87,12 +98,24 @@ HeaderVecResult http_parse_headers(StrSlice req, Arena* arena) {
     HeaderVec headers = HeaderVec_make(arena, 5);
     for (size_t i  = 1; i < splitted_req.len; i++) {
         StrSlice header_line = splitted_req.data[i];
+
+        // Hack to remove \r from Header. It would be better to split on \r\n
+        if (header_line.len > 0 && header_line.ptr[header_line.len - 1] == '\r') {
+             header_line.len -= 1; 
+        }
+
+        // Skip empty lines (end of headers) 
+        if (header_line.len == 0) { 
+            continue; 
+        }
+
         if (header_line.len > MAX_HEADER_SIZE) {
             invalid_headers = true;
             break;
         }
         size_t split_index = slice_until(header_line, 0, ':');
         if (split_index == header_line.len) {
+            printf("error: %s", slice_to_cstr(header_line, arena));
             // No ':' found -> invalid Headers -> Invalid Http Request
             invalid_headers = true;
             break;
@@ -152,9 +175,12 @@ RequestResult validate_and_parse_head(StrSlice head, Arena* arena) {
     return RequestResult_success(res);
 }
 
-StrSliceResult read_http_body(int client_fd, Arena* arena, size_t bytes_to_read) {
+StrSliceResult read_http_body(int client_fd, Arena* arena, size_t bytes_to_read, StrSlice already_consumed_body) {
+   // printf("Already consumed body: %zu \n", already_consumed_body.len);
+    slice_print(already_consumed_body);
     StrBuilder sb = sb_make(arena, 4096);
-    size_t total = 0;
+    sb_push_slice(&sb, already_consumed_body);
+    size_t total = sb.len;
     char temp[2048];
 
     while (total < bytes_to_read) {
@@ -178,21 +204,22 @@ StrSliceResult read_http_body(int client_fd, Arena* arena, size_t bytes_to_read)
 
 
 RequestResult http_read_and_validate_request(int client_fd, Arena* arena) {
-    StrSliceResult head = read_http_head(client_fd, arena);
+    HttpHeadResult head = read_http_head(client_fd, arena);
     if (head.ok == false) {
         return RequestResult_fail(head.error);
     }
 
-    RequestResult req_res = validate_and_parse_head(head.result, arena);
+    RequestResult req_res = validate_and_parse_head(head.result.head, arena);
     if (req_res.ok == false) {
         return RequestResult_fail(req_res.error);
     }
+
     bool content_length_header_present = false;
     size_t body_length = 0;
-    for (int i = 0; i < req_res.result.headers.len; i++) {
+    for (size_t i = 0; i < req_res.result.headers.len; i++) {
             Header h = req_res.result.headers.data[i];
             if (slice_eq(h.name, slice_from_cstr("Content-Length"))) {
-                body_length = atol(h.value.ptr);
+                body_length = atol(slice_to_cstr(h.value, arena));
                 content_length_header_present = true;
             }
     }
@@ -205,7 +232,7 @@ RequestResult http_read_and_validate_request(int client_fd, Arena* arena) {
         if (body_length > MAX_BODY_LENGTH) {
             return RequestResult_fail(make_error("Body is to large"));
         }
-        StrSliceResult body_res = read_http_body(client_fd, arena, body_length);
+        StrSliceResult body_res = read_http_body(client_fd, arena, body_length, head.result.leftover);
         if(body_res.ok == false) {
             return RequestResult_fail(body_res.error);
         }
@@ -215,89 +242,11 @@ RequestResult http_read_and_validate_request(int client_fd, Arena* arena) {
     return req_res;
 }
 
-
-// TODO delete
-StrSliceResult http_read_request(int client_fd, Arena* arena) {
-    StrBuilder sb = sb_make(arena, 4096);
-    size_t req_size = 0;
-    char temp[2048];
-    while (1) {
-        int n = read(client_fd, temp, sizeof(temp));
-        if (n <= 0) {
-            break;
-        }
-        req_size += n;
-        if (req_size > MAX_REQUEST_SIZE) {
-            return StrSliceResult_fail(make_error(MAX_REQUEST_SIZE_ERR));
-        }
-
-        sb_push_slice(&sb, slice_from_cstr_len(temp, n));
-
-        // Stop when we see end of headers: "\r\n\r\n"
-        // TODo not break .Change state to evaluate header and the parse body
-        if (sb.len >= 4 &&
-            memmem(sb.ptr, sb.len, "\r\n\r\n", 4) != NULL) {
-            break;
-        }
-    }
-    StrSlice result = sb_to_slice(&sb);
-    return StrSliceResult_success(result);
-}
-
-// TODO delete
-// TODO should take InternalHttpRequest as an argument
-Request http_parse_request(StrSlice req, Arena* arena) {
-    /* TODO validate that it contains
-    GET/PUT/POST/PATCH/DELETE <space> path <space> HTTP/1.1 -> Max size 4096 bytes
-    0..100 Headers with max size of 16kb
-    Check Content-Length Header max size is 10Mb check that body size equals value in Content-Length Header
-    */
-
-   // TODO when using HeadBodySeparatedHttpRequest we can get rid of the split here.
-    const char* body_separator = "\r\n\r\n";
-    char* end = memmem(req.ptr, req.len, body_separator, 4);
-    size_t header_len = end - req.ptr;
-    StrSlice head = { req.ptr, header_len };
-    StrSlice body = { req.ptr + header_len, req.len - (header_len + 4) }; // +4 because of "\r\n\r\n"
-
-    printf("Head \n");
-    slice_print(head);
-    printf("BODY \n");
-    slice_print(body);
-
-    // TODO validate head. Validate if it starts with GET/PUT/POST/PATCH/DELETE. Then there should be a space.
-    // Then a max size long url. Then a space again and then there should be "HTTP/1.1"
-
-    size_t method_end = slice_until(req, 0, ' ');
-    StrSlice method = slice_sub(req, 0, method_end);
-
-    size_t path_start = method_end + 1; // skip space
-    size_t path_end = slice_until(req, path_start, ' ');
-    StrSlice path = slice_sub(req, path_start, path_end);
-
-    size_t version_start = path_end + 1; // skip space
-    size_t version_end = slice_until(req, version_start, '\r');
-    StrSlice version = slice_sub(req, version_start, version_end);
-
-    HeaderVecResult headers = http_parse_headers(head, arena);
-
-    if (headers.ok == false) {
-        // TODO early return
-    }
-
-    // TODO validate
-
-    return (Request){
-        .method = method,
-        .path = path,
-        .version = version,
-        .headers = headers.result
-    };
-}
-
 HttpMethod http_method_from_slice(StrSlice slice) {
     if (slice_eq(slice, slice_from_cstr("GET"))) {
         return METHOD_GET;
+    } else if (slice_eq(slice, slice_from_cstr("POST"))) {
+        return METHOD_POST;
     }
 
     return METHOD_UNKNOWN;
@@ -380,7 +329,7 @@ HttpResponse match_http_handler(Request request, Handlers handlers, Arena* arena
             }
         }
 
-        return handler_desc.handler(path_params, query_params, request.headers);
+        return handler_desc.handler(path_params, query_params, request.headers, request.body);
     }
 
     return (HttpResponse) {
@@ -456,21 +405,15 @@ void http_start_server(int port, Handlers handlers) {
             goto close_connection;
         }
 
-        StrSliceResult request_result = http_read_request(client_fd, request_arena);
-        if (request_result.ok == false) {
-            send_http_response(create_bad_request(), request_arena, client_fd);
+        RequestResult request_res = http_read_and_validate_request(client_fd, request_arena);
+        if (request_res.ok == false) {
+            printf("Invalid request: %s\n", slice_to_cstr(request_res.error.message, request_arena));
             goto close_connection;
         }
-        StrSlice request = request_result.result;
-        if (request.len <= 0) {
-            // Don't send anything back 
-            goto close_connection;
-        } 
+        Request request = request_res.result;
 
-        Request parsed_request = http_parse_request(request, request_arena);
-        HttpResponse http_response = match_http_handler(parsed_request, handlers, request_arena);
+        HttpResponse http_response = match_http_handler(request, handlers, request_arena);
         send_http_response(http_response, request_arena, client_fd);
-
 close_connection:
         close(client_fd);
         arena_free(request_arena);

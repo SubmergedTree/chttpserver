@@ -108,7 +108,7 @@ cleanup_fp:
 
 CalcService createCalcService();
 
-HttpResponse handle_http_ping(Map path_params, Map query_params, HeaderVec headers)
+HttpResponse handle_http_ping(Map path_params, Map query_params, HeaderVec headers, StrSlice body)
 {
     printf("Headers: \n");
     for (size_t i = 0; i < headers.len; i++) {
@@ -122,6 +122,9 @@ HttpResponse handle_http_ping(Map path_params, Map query_params, HeaderVec heade
 
     printf("QueryParams: \n");
     print_map(&query_params);
+
+    printf("Body: \n");
+    slice_print(body);
 
     printf("Handler handle_http_ping called \n");
 
@@ -166,12 +169,15 @@ int main()
          printf("Data written to output.txt\n");
      }*/
 
-    HttpHandlerDescriptor handler_descriptors[1] = {
+    HttpHandlerDescriptor handler_descriptors[2] = {
         {.method = METHOD_GET,
          .path = slice_from_cstr("/foo/${bar}"),
+         .handler = handle_http_ping},
+         {.method = METHOD_POST,
+         .path = slice_from_cstr("/api/login"),
          .handler = handle_http_ping}};
 
-    Handlers handlers = {.handlers_len = 1, .handlers = handler_descriptors};
+    Handlers handlers = {.handlers_len = 2, .handlers = handler_descriptors};
 
     http_start_server(8080, handlers);
 
