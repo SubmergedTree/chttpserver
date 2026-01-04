@@ -58,7 +58,7 @@ typedef struct {
 
 
 // PathParams, QueryParams, Headers, Body -> ResponseBody
-typedef HttpResponse (*HttpHandler)(Map, Map, HeaderVec, StrSlice); // TODO Headers
+typedef HttpResponse (*HttpHandler)(Arena* arena, Map, Map, HeaderVec, StrSlice);
 
 typedef struct {
     HttpMethod method;

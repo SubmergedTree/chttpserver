@@ -8,20 +8,18 @@ TARGET  = app
 # Explicit source files
 SRC     = main.c \
           arena.c \
-          json.c \
           str_slice.c \
           http.c \
           map.c 
 
 # Explicit header files (for dependency tracking)
 HDR     = arena.h \
-          json.h \
           str_slice.h \
           http.h \
           map.h \
           vector.h \
           result.h \
-          str_slice_result.h
+          str_slice_result.h 
 
 # Object files
 OBJ     = $(SRC:.c=.o)

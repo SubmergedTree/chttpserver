@@ -35,7 +35,6 @@ typedef struct {
 
 RESULT(HttpHead);
 
-// TODO does not work. We can't gurantee that there is no bit of body in the readed bytes.
 HttpHeadResult read_http_head(int client_fd, Arena* arena) {
     StrBuilder sb = sb_make(arena, 4096);
     size_t req_size = 0;
@@ -50,7 +49,6 @@ HttpHeadResult read_http_head(int client_fd, Arena* arena) {
         if (req_size > MAX_REQUEST_SIZE) {
             return HttpHeadResult_fail(make_error(MAX_REQUEST_SIZE_ERR));
         }
-
 
         void* pos = memmem(temp, n, "\r\n\r\n", 4);
         if (pos != NULL) {
@@ -228,7 +226,6 @@ RequestResult http_read_and_validate_request(int client_fd, Arena* arena) {
         if (body_length == 0) {
             return RequestResult_fail(make_error("Body length can't be zero"));
         }
-
         if (body_length > MAX_BODY_LENGTH) {
             return RequestResult_fail(make_error("Body is to large"));
         }
@@ -329,7 +326,7 @@ HttpResponse match_http_handler(Request request, Handlers handlers, Arena* arena
             }
         }
 
-        return handler_desc.handler(path_params, query_params, request.headers, request.body);
+        return handler_desc.handler(arena, path_params, query_params, request.headers, request.body);
     }
 
     return (HttpResponse) {
@@ -411,9 +408,9 @@ void http_start_server(int port, Handlers handlers) {
             goto close_connection;
         }
         Request request = request_res.result;
-
         HttpResponse http_response = match_http_handler(request, handlers, request_arena);
         send_http_response(http_response, request_arena, client_fd);
+
 close_connection:
         close(client_fd);
         arena_free(request_arena);
